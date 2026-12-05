@@ -215,7 +215,8 @@ pub enum Handoff {
     /// there — so it is some other unit's.
     AppNeverLeft,
     /// A new bootloader appeared and then left again: it has most likely idled
-    /// back into its application.
+    /// back into its application. This stands even if a bootloader is at that
+    /// path again afterwards — it can no longer be taken for the same unit.
     BootloaderLeft,
     /// The application left and no bootloader appeared.
     NoBootloader,
@@ -239,6 +240,23 @@ pub fn watch(
     bus: &mut dyn Bus,
     clock: &mut dyn Clock,
 ) -> Result<Handoff> {
+    Ok(observe(target, preexisting, bus, clock)?.outcome)
+}
+
+/// What a watch saw: how it ended, and whether the addressed application was
+/// missing from the bus on any poll. The second is what tells a reboot whose
+/// reply was lost from a request that never took.
+struct Watched {
+    outcome: Handoff,
+    app_left: bool,
+}
+
+fn observe(
+    target: &Target,
+    preexisting: &BTreeSet<String>,
+    bus: &mut dyn Bus,
+    clock: &mut dyn Clock,
+) -> Result<Watched> {
     let deadline = clock.now() + DEADLINE;
     // Every new bootloader ever seen, and the ones there on the latest poll.
     // Both are needed: a second one that came and went still means the
@@ -247,6 +265,11 @@ pub fn watch(
     let mut ever: BTreeSet<String> = BTreeSet::new();
     let mut present: BTreeSet<String>;
     let mut app_present;
+    let mut app_left = false;
+    // Latched, unlike the application's presence: once a new bootloader has
+    // dropped off the bus, a path is all that connects it to whatever is
+    // there next, and a freed path can be handed to another unit.
+    let mut departed = false;
     let mut settled = 0u32;
     loop {
         clock.sleep(POLL);
@@ -254,13 +277,15 @@ pub fn watch(
         // Re-evaluated every poll, not latched: a momentarily absent
         // interface that comes back means the reboot did not stick.
         app_present = target.is_present(&entries);
+        app_left |= !app_present;
         present = bootloader_paths(&entries, target.vid, target.pid)
             .into_iter()
             .filter(|p| !preexisting.contains(p))
             .collect();
+        departed |= ever.iter().any(|p| !present.contains(p));
         ever.extend(present.iter().cloned());
 
-        let winning = !app_present && present.len() == 1 && ever.len() == 1;
+        let winning = !app_present && !departed && present.len() == 1 && ever.len() == 1;
         if winning {
             settled += 1;
             if settled >= SETTLE_POLLS {
@@ -277,13 +302,13 @@ pub fn watch(
         }
     }
 
-    Ok(if settled >= SETTLE_POLLS {
+    let outcome = if settled >= SETTLE_POLLS {
         Handoff::Arrived {
             path: present.into_iter().next().expect("one bootloader present"),
         }
     } else if ever.len() > 1 {
         Handoff::MultipleArrived { count: ever.len() }
-    } else if ever.len() == 1 && present.is_empty() {
+    } else if departed {
         Handoff::BootloaderLeft
     } else if ever.len() == 1 {
         Handoff::AppNeverLeft
@@ -291,7 +316,8 @@ pub fn watch(
         Handoff::NoBootloader
     } else {
         Handoff::StillPresent
-    })
+    };
+    Ok(Watched { outcome, app_left })
 }
 
 /// The whole hand-off: check the bus is clear, reboot `dev`, watch.
@@ -335,13 +361,28 @@ pub fn enter_and_watch(
 
     // No reply. The handle is kept: if the application turns out not to have
     // left, the session the request was sent in may still be armed.
-    let outcome = watch(target, &before, bus, clock)?;
+    let Watched { outcome, app_left } = match observe(target, &before, bus, clock) {
+        Ok(watched) => watched,
+        Err(e) => {
+            // The bus could not be read, so whether it left is not known.
+            // Close the session in case it did not; a device that has gone
+            // never sees this.
+            let _ = op_disarm(&dev);
+            return Err(e);
+        }
+    };
     match outcome {
         Handoff::StillPresent | Handoff::AppNeverLeft => {
             let _ = op_disarm(&dev);
             if outcome == Handoff::StillPresent {
                 return Err(unanswered);
             }
+        }
+        // Bootloaders came, in numbers or only to leave again, around an
+        // application that was on the bus at every poll. None of them is
+        // this unit, and its request is as unconfirmed as it was.
+        Handoff::MultipleArrived { .. } | Handoff::BootloaderLeft if !app_left => {
+            let _ = op_disarm(&dev);
         }
         // It left: the request took, and only its reply was lost.
         _ => accepted(),
@@ -504,6 +545,21 @@ mod tests {
             vec![app("app-1")], // idled back into the application
         ]);
         assert_eq!(outcome, Handoff::BootloaderLeft);
+    }
+
+    /// A path is not an identity. A bootloader that dropped off the bus and
+    /// one that is at the same path a poll later may be two units: the first
+    /// idled back into its application, and the path went to the next
+    /// arrival. Three settled polls after the gap must not make it ours.
+    #[test]
+    fn a_bootloader_back_at_the_same_path_after_a_gap_is_not_handed_over() {
+        let (outcome, scans) = run(vec![
+            vec![boot("boot-9")],
+            vec![], // gone for one poll
+            vec![boot("boot-9")],
+        ]);
+        assert_eq!(outcome, Handoff::BootloaderLeft);
+        assert_eq!(scans, POLLS_TO_DEADLINE);
     }
 
     #[test]
@@ -706,6 +762,115 @@ mod tests {
             link.commands(),
             vec![0x5A, 0x84, 0x85, 0x84],
             "the session the request was sent in is closed"
+        );
+    }
+
+    /// Without a reply, what happened to the application is the only
+    /// evidence that the request took. New bootloaders prove nothing about a
+    /// unit whose application never left the bus.
+    #[test]
+    fn a_silent_request_is_not_accepted_on_the_strength_of_other_bootloaders() {
+        let cases: [(Vec<Vec<BusEntry>>, Handoff); 2] = [
+            (
+                vec![
+                    vec![app("app-1")], // the pre-check
+                    vec![app("app-1"), boot("boot-8"), boot("boot-9")],
+                ],
+                Handoff::MultipleArrived { count: 2 },
+            ),
+            (
+                vec![
+                    vec![app("app-1")], // the pre-check
+                    vec![app("app-1"), boot("boot-9")],
+                    vec![app("app-1")],
+                ],
+                Handoff::BootloaderLeft,
+            ),
+        ];
+        for (frames, expected) in cases {
+            let link = silent_on_reboot();
+            let mut bus = FakeBus::new(frames);
+            let mut accepted = 0;
+            let outcome = enter_and_watch(
+                link.device(),
+                &target(),
+                &mut bus,
+                &mut FakeClock::new(),
+                &mut || accepted += 1,
+            )
+            .unwrap();
+            assert_eq!(outcome, expected);
+            assert_eq!(accepted, 0, "{expected:?}: the application never left");
+            assert_eq!(
+                link.commands(),
+                vec![0x5A, 0x84, 0x85, 0x84],
+                "{expected:?}: the session the request was sent in is closed"
+            );
+        }
+    }
+
+    /// The same outcome with the application gone in between is a reboot that
+    /// took: the dongle went to its bootloader and idled back.
+    #[test]
+    fn a_silent_request_is_accepted_when_the_application_left_and_came_back() {
+        let link = silent_on_reboot();
+        let mut bus = FakeBus::new(vec![
+            vec![app("app-1")],   // the pre-check
+            vec![boot("boot-9")], // rebooted
+            vec![app("app-1")],   // and idled back
+        ]);
+        let mut accepted = 0;
+        let outcome = enter_and_watch(
+            link.device(),
+            &target(),
+            &mut bus,
+            &mut FakeClock::new(),
+            &mut || accepted += 1,
+        )
+        .unwrap();
+        assert_eq!(outcome, Handoff::BootloaderLeft);
+        assert_eq!(accepted, 1);
+        assert_eq!(link.commands(), vec![0x5A, 0x84, 0x85]);
+    }
+
+    /// Answers the first `good` scans, then fails.
+    struct FailingBus {
+        good: usize,
+        scans: usize,
+    }
+
+    impl Bus for FailingBus {
+        fn scan(&mut self) -> Result<Vec<BusEntry>> {
+            self.scans += 1;
+            if self.scans > self.good {
+                anyhow::bail!("the bus could not be listed");
+            }
+            Ok(vec![app("app-1")])
+        }
+    }
+
+    #[test]
+    fn a_silent_request_is_disarmed_when_the_bus_cannot_be_watched() {
+        let link = silent_on_reboot();
+        let mut bus = FailingBus { good: 1, scans: 0 };
+        let mut accepted = 0;
+        let err = enter_and_watch(
+            link.device(),
+            &target(),
+            &mut bus,
+            &mut FakeClock::new(),
+            &mut || accepted += 1,
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("could not be listed"),
+            "{err:#}"
+        );
+        assert_eq!(accepted, 0);
+        assert_eq!(
+            link.commands(),
+            vec![0x5A, 0x84, 0x85, 0x84],
+            "the session may still be armed, so it is closed"
         );
     }
 
