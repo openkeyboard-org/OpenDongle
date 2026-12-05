@@ -11,6 +11,8 @@
 //! OpenBoot — which attests only a length and a CRC — would flash either. What
 //! tells them apart is the ODG2 header inside each image, so this reads it.
 
+use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 
 use anyhow::{bail, Context, Result};
@@ -20,7 +22,7 @@ use openboot::proto::consts::{OB_FAMILY_CH570, OB_FAMILY_CH592};
 use opendongle::hex::{identify_image, slot_bases_for_family};
 
 /// Larger than any bundle can be (two full CH592 slots are under 450 KiB), so
-/// a file picked by mistake is refused before it is read into memory.
+/// a file picked by mistake is refused without being read into memory whole.
 const MAX_BUNDLE_BYTES: u64 = 1024 * 1024;
 
 /// The dongle families, as each side numbers them: the ODG2 family byte the
@@ -45,28 +47,35 @@ pub struct Variant {
 
 /// A bundle that is intact, is an OpenDongle application, and carries the
 /// build for both slots of one chip family.
+///
+/// Read-only once parsed: the family and the builds are what the bundle was
+/// checked to contain, and the update trusts them to still describe it.
 #[derive(Debug, Clone)]
 pub struct Artifact {
     source: Source,
-    /// The ODG2 family byte: what the dongle's application reports for itself.
-    pub family: u8,
-    /// Slot A's build, then slot B's.
-    pub variants: [Variant; 2],
+    family: u8,
+    variants: [Variant; 2],
 }
 
 impl Artifact {
     /// Read and check a bundle file.
     pub fn load(path: &Path) -> Result<Artifact> {
-        let size = std::fs::metadata(path)
-            .with_context(|| format!("read {}", path.display()))?
-            .len();
-        if size > MAX_BUNDLE_BYTES {
+        // The limit is on the read itself, not on the size the file system
+        // reports: a device node or a pipe reports none and need never end.
+        let reading = || format!("read {}", path.display());
+        let mut raw = Vec::new();
+        File::open(path)
+            .with_context(reading)?
+            .take(MAX_BUNDLE_BYTES + 1)
+            .read_to_end(&mut raw)
+            .with_context(reading)?;
+        if raw.len() as u64 > MAX_BUNDLE_BYTES {
             bail!(
-                "{} is {size} bytes; an update bundle is never that large",
-                path.display()
+                "{} is over {} KiB; an update bundle is never that large",
+                path.display(),
+                MAX_BUNDLE_BYTES / 1024
             );
         }
-        let raw = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
         Artifact::parse(&raw).with_context(|| format!("{}", path.display()))
     }
 
@@ -148,6 +157,16 @@ impl Artifact {
     /// device offers.
     pub fn source(&self) -> &Source {
         &self.source
+    }
+
+    /// The ODG2 family byte: what the dongle's application reports for itself.
+    pub fn family(&self) -> u8 {
+        self.family
+    }
+
+    /// Slot A's build, then slot B's.
+    pub fn variants(&self) -> &[Variant; 2] {
+        &self.variants
     }
 
     /// The build linked for `base`.
@@ -232,11 +251,11 @@ pub(crate) mod tests {
     #[test]
     fn a_release_bundle_is_accepted_and_describes_both_slots() {
         let artifact = Artifact::parse(&ch592_bundle(0x1000)).unwrap();
-        assert_eq!(artifact.family, 0x92);
+        assert_eq!(artifact.family(), 0x92);
         assert_eq!(artifact.chip_name(), "CH592");
         assert_eq!(
-            artifact.variants,
-            [
+            artifact.variants(),
+            &[
                 Variant {
                     base: 0x2000,
                     len: 0x1000,
@@ -355,5 +374,47 @@ pub(crate) mod tests {
         assert!(Artifact::parse(&raw).is_err());
         assert!(Artifact::parse(&raw[..raw.len() - 4]).is_err());
         assert!(Artifact::parse(b"not a bundle at all").is_err());
+    }
+
+    /* --- reading the file ------------------------------------------------ */
+
+    /// A file in the temporary directory, removed when the test ends.
+    struct Scratch(std::path::PathBuf);
+
+    impl Scratch {
+        fn holding(name: &str, bytes: &[u8]) -> Scratch {
+            let path =
+                std::env::temp_dir().join(format!("opendongle-{}-{name}", std::process::id()));
+            std::fs::write(&path, bytes).unwrap();
+            Scratch(path)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_bundle_file_loads() {
+        let file = Scratch::holding("good.obb", &ch592_bundle(0x1000));
+        assert_eq!(Artifact::load(&file.0).unwrap().chip_name(), "CH592");
+    }
+
+    #[test]
+    fn a_file_over_the_limit_is_refused() {
+        let file = Scratch::holding("big.obb", &vec![0u8; MAX_BUNDLE_BYTES as usize + 1]);
+        let why = format!("{:#}", Artifact::load(&file.0).unwrap_err());
+        assert!(why.contains("never that large"), "{why}");
+    }
+
+    /// The size a file system reports is not a bound on what a read returns:
+    /// this one reports zero bytes and never reaches its end.
+    #[cfg(unix)]
+    #[test]
+    fn a_source_that_never_ends_is_refused_at_the_limit() {
+        let why = format!("{:#}", Artifact::load(Path::new("/dev/zero")).unwrap_err());
+        assert!(why.contains("never that large"), "{why}");
     }
 }

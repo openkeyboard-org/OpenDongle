@@ -135,7 +135,7 @@ fn run(cli: &Cli) -> Result<ExitCode> {
         cli.bundle.display(),
         artifact.chip_name()
     );
-    for (slot, v) in ["A", "B"].iter().zip(&artifact.variants) {
+    for (slot, v) in ["A", "B"].iter().zip(artifact.variants()) {
         println!(
             "  slot {slot}  base 0x{:08X}  {:>7} B  build {:08X}",
             v.base, v.len, v.build_id
@@ -196,7 +196,7 @@ fn run(cli: &Cli) -> Result<ExitCode> {
     let before = Identity::read(&dev)?;
     println!("dongle {}: {}", dev.path, describe(&before));
     if artifact
-        .variants
+        .variants()
         .iter()
         .any(|v| v.build_id == before.build_id)
     {

@@ -178,8 +178,10 @@ pub enum Outcome {
     /// The reboot into the bootloader could not be pinned to this dongle.
     /// Nothing was written.
     HandoffFailed(Handoff),
-    /// The update stopped before COMMIT, so the previous application is still
-    /// the one the dongle boots. `back` is whether it was seen to.
+    /// The update was not applied: it stopped before COMMIT, or COMMIT went
+    /// unanswered and the addressed dongle then came back on its previous
+    /// build. Either way the previous application is the one the dongle
+    /// boots. `back` is whether it was seen to.
     NotCommitted { why: Stopped, back: Confirmation },
     /// The new image was committed. `running` is whether the dongle was then
     /// seen running it; `problem` is anything that went wrong on the way
@@ -325,20 +327,21 @@ pub fn flash_session(
 
     // The interface that was opened must be the bootloader now answering:
     // its USB serial is built from the UID it reports.
+    let uid = job.info().uid_hex();
     if let Some(serial) = serial {
-        if !serial.eq_ignore_ascii_case(&job.info.uid_hex()) {
+        if !serial.eq_ignore_ascii_case(&uid) {
             boot(&mut client);
             return Ended::NotCommitted(Stopped::Failed(format!(
-                "the bootloader opened has USB serial {serial} but answers HELLO as {}; \
-                 refusing to write to it",
-                job.info.uid_hex()
+                "the bootloader opened has USB serial {serial} but answers HELLO as {uid}; \
+                 refusing to write to it"
             )));
         }
     }
 
     tracker.observer.progress(Progress::Stage(Stage::Flashing));
-    let base = job.plan.base;
-    let e = match flows::execute_flash(&mut client, &job, &mut tracker) {
+    // The job is used up by the flash, and holds the client until then.
+    let (base, write_slot) = (job.plan().base, job.info().write_slot);
+    let e = match flows::execute_flash(job, &mut tracker) {
         Ok(done) => {
             return Ended::Committed {
                 base,
@@ -386,7 +389,7 @@ pub fn flash_session(
             // fresh HELLO settles it: a commit swaps the slots, so the slot
             // that was offered for writing is now the active one.
             match client.hello() {
-                Ok(now) if now.active_slot == job.info.write_slot => {
+                Ok(now) if now.active_slot == write_slot => {
                     boot(&mut client);
                     Ended::Committed {
                         base,
@@ -528,11 +531,11 @@ pub fn run(
 
     // Who is this, and is the bundle for it? Unarmed: nothing is disturbed.
     let before = Identity::read(&dev).context("reading the dongle's status")?;
-    if before.family != artifact.family {
+    if before.family != artifact.family() {
         return Ok(Outcome::Refused(format!(
             "the bundle is for {} (family 0x{:02X}) but this dongle reports family 0x{:02X}",
             artifact.chip_name(),
-            artifact.family,
+            artifact.family(),
             before.family
         )));
     }
